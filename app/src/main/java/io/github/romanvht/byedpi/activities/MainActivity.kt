@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.VpnService
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.os.Bundle
 import android.util.Log
 import android.view.Menu
@@ -22,8 +24,10 @@ import androidx.activity.result.ActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
+import io.github.romanvht.byedpi.BuildConfig
 import io.github.romanvht.byedpi.R
 import io.github.romanvht.byedpi.data.*
 import io.github.romanvht.byedpi.databinding.ActivityMainBinding
@@ -33,6 +37,7 @@ import io.github.romanvht.byedpi.services.appStatus
 import io.github.romanvht.byedpi.utility.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.system.exitProcess
 
@@ -76,6 +81,20 @@ class MainActivity : BaseActivity() {
         ActivityResultContracts.StartActivityForResult(),
         ::handleLogsFileResult
     )
+
+    private var pendingUpdateApk: File? = null
+    private var updateCheckRunning = false
+
+    private val installPermissionRegister = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = pendingUpdateApk
+        if (apk != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+            launchApkInstaller(apk)
+        } else {
+            Toast.makeText(this, R.string.update_install_permission_needed, Toast.LENGTH_LONG).show()
+        }
+    }
 
     private fun handleLogsFileResult(result: ActivityResult) {
         if (result.resultCode != RESULT_OK) return
@@ -276,6 +295,7 @@ class MainActivity : BaseActivity() {
         }
 
         ShortcutUtils.update(this)
+        checkForUpdates(force = false)
     }
 
     override fun onResume() {
@@ -357,6 +377,11 @@ class MainActivity : BaseActivity() {
                 true
             }
 
+            R.id.action_check_updates -> {
+                checkForUpdates(force = true)
+                true
+            }
+
             R.id.action_save_logs -> {
                 val intent = Intent(this, FileActivity::class.java)
                 intent.putExtra(FileActivity.EXTRA_MODE, FileActivity.MODE_CREATE)
@@ -383,6 +408,82 @@ class MainActivity : BaseActivity() {
             }
 
             else -> super.onOptionsItemSelected(item)
+        }
+    }
+
+    private fun checkForUpdates(force: Boolean) {
+        val prefs = getPreferences()
+        val now = System.currentTimeMillis()
+        val lastCheck = prefs.getLong("last_update_check", 0L)
+        if (!force && now - lastCheck < 24L * 60L * 60L * 1000L) return
+        if (updateCheckRunning) return
+        updateCheckRunning = true
+
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { AppUpdateChecker.findUpdate(BuildConfig.VERSION_NAME) }
+            }
+            updateCheckRunning = false
+            if (result.isSuccess) prefs.edit { putLong("last_update_check", now) }
+            if (isFinishing || isDestroyed) return@launch
+
+            val update = result.getOrNull()
+            if (update != null) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(R.string.update_available_title)
+                    .setMessage(getString(R.string.update_available_message, update.version))
+                    .setPositiveButton(R.string.update_install) { _, _ -> downloadAndInstall(update) }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            } else if (force) {
+                val message = if (result.isSuccess) R.string.update_no_updates else R.string.update_check_failed
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun downloadAndInstall(update: AppUpdateChecker.Update) {
+        Toast.makeText(this, R.string.update_downloading, Toast.LENGTH_LONG).show()
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { AppUpdateChecker.download(this@MainActivity, update) }
+            }
+            val apk = result.getOrNull()
+            if (apk == null) {
+                Toast.makeText(this@MainActivity, R.string.update_download_failed, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            pendingUpdateApk = apk
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(R.string.update_permission_title)
+                    .setMessage(R.string.update_permission_message)
+                    .setPositiveButton(R.string.update_open_settings) { _, _ ->
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                        installPermissionRegister.launch(intent)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            } else {
+                launchApkInstaller(apk)
+            }
+        }
+    }
+
+    private fun launchApkInstaller(apk: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (exception: Exception) {
+            Log.e(TAG, "Failed to open Android package installer", exception)
+            Toast.makeText(this, R.string.update_install_failed, Toast.LENGTH_LONG).show()
         }
     }
 
