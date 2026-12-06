@@ -158,10 +158,23 @@ class MainActivity : BaseActivity() {
         if (!prefs.contains("quick_initialized")) {
             prefs.edit {
                 if (!prefs.contains("applist_type")) {
-                    putString("applist_type", "whitelist")
-                    putStringSet("selected_apps", scopes.first())
+                    putString("applist_type", "disable")
+                    putStringSet("selected_apps", emptySet())
                 }
                 putBoolean("quick_initialized", true)
+            }
+        }
+        // Migrate untouched first-run scope from the previous Discord/YouTube/Telegram
+        // whitelist to all apps. Keep any scope the user explicitly customized.
+        if (!prefs.getBoolean("all_apps_default_migrated", false)) {
+            val wasOldDefault = prefs.getString("applist_type", "disable") == "whitelist" &&
+                prefs.getSelectedApps() == scopes.first()
+            prefs.edit {
+                if (wasOldDefault) {
+                    putString("applist_type", "disable")
+                    putStringSet("selected_apps", emptySet())
+                }
+                putBoolean("all_apps_default_migrated", true)
             }
         }
         advanced = prefs.getBoolean("advanced_view", false)
